@@ -97,18 +97,29 @@ const OTP_BRIDGE_JS = `
           inputs[i].setAttribute('inputmode', 'numeric');
         }
       }
-      reportOtpScreen(inputs);
+      reportAuthScreen(inputs);
     }
-    var lastOtpVisible = null;
-    function reportOtpScreen(inputs) {
+    // Titles of the site's login / signup / OTP popup steps.
+    var AUTH_TITLE_RE = /^(Login or Sign Up|Verify with OTP|Create new account|Sign Up)$/i;
+    var lastAuthVisible = null;
+    // Tells the app whether the login/signup/OTP screen is showing, so it can
+    // hide the bottom tab bar (the popup has its own close button).
+    function reportAuthScreen(inputs) {
       var visible = false;
       for (var i = 0; i < inputs.length; i++) {
         if (inputs[i].getClientRects().length > 0) { visible = true; break; }
       }
-      if (visible === lastOtpVisible) { return; }
-      lastOtpVisible = visible;
+      if (!visible) {
+        var titles = document.querySelectorAll('h1');
+        for (var j = 0; j < titles.length; j++) {
+          if (AUTH_TITLE_RE.test((titles[j].textContent || '').trim()) &&
+              titles[j].getClientRects().length > 0) { visible = true; break; }
+        }
+      }
+      if (visible === lastAuthVisible) { return; }
+      lastAuthVisible = visible;
       try {
-        window.ReactNativeWebView.postMessage(JSON.stringify({type: 'OTP_SCREEN', visible: visible}));
+        window.ReactNativeWebView.postMessage(JSON.stringify({type: 'AUTH_SCREEN', visible: visible}));
       } catch (e) {}
     }
     // Coalesce DOM mutations: run the check at most once per animation frame.
@@ -381,8 +392,8 @@ function AppContent() {
   const [canGoBack, setCanGoBack] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>('home');
-  // Hides the bottom tab bar while the website's OTP screen is open.
-  const [isOtpScreen, setIsOtpScreen] = useState(false);
+  // Hides the bottom tab bar while the website's login/signup/OTP screen is open.
+  const [isAuthScreen, setIsAuthScreen] = useState(false);
   const tabBarSafeAreaStyle = React.useMemo(
     () =>
       StyleSheet.create({
@@ -456,7 +467,7 @@ function AppContent() {
     webViewRef.current?.reload();
   }, []);
 
-  const onLoadStart = useCallback(() => setIsOtpScreen(false), []);
+  const onLoadStart = useCallback(() => setIsAuthScreen(false), []);
 
   const onLoadEnd = useCallback(() => {
     setIsOffline(false);
@@ -472,8 +483,8 @@ function AppContent() {
         saveDownloadedFile(data);
       } else if (data.type === 'DOWNLOAD_FAILED') {
         Alert.alert('Download failed', 'Could not download the file. Please try again.');
-      } else if (data.type === 'OTP_SCREEN') {
-        setIsOtpScreen(!!data.visible);
+      } else if (data.type === 'AUTH_SCREEN') {
+        setIsAuthScreen(!!data.visible);
       } else if (data.type === 'OTP_REQUESTED' && Platform.OS === 'android') {
         ArvelliNative?.startOtpListener?.().catch(() => {});
       }
@@ -582,8 +593,8 @@ function AppContent() {
           </View>
         )}
 
-        {/* Bottom Tab Bar (hidden on the OTP screen) */}
-        {isOtpScreen ? (
+        {/* Bottom Tab Bar (hidden on the login/signup/OTP screen) */}
+        {isAuthScreen ? (
           <View style={[styles.tabBarHiddenSpacer, {height: insets.bottom}]} />
         ) : (
           <View
