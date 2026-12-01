@@ -16,6 +16,9 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableMap
+import android.widget.Toast
+import java.util.concurrent.Executors
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.google.android.gms.auth.api.phone.SmsRetriever
 import com.google.android.gms.common.api.CommonStatusCodes
@@ -26,6 +29,8 @@ import com.google.android.gms.common.api.Status
  *  - openWhatsApp: lets the user pick WhatsApp or WhatsApp Business when both are installed.
  *  - startOtpListener: uses the SMS User Consent API (no SMS permission needed) to read the
  *    next OTP SMS and emit it to JS as an "onOtpReceived" event.
+ *  - saveFile: saves a downloaded file (invoice) to Downloads and shows a notification that
+ *    opens it when tapped.
  */
 class ArvelliNativeModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext), ActivityEventListener {
@@ -38,6 +43,7 @@ class ArvelliNativeModule(private val reactContext: ReactApplicationContext) :
   }
 
   private var smsReceiver: BroadcastReceiver? = null
+  private val ioExecutor = Executors.newSingleThreadExecutor()
 
   init {
     reactContext.addActivityEventListener(this)
@@ -101,6 +107,56 @@ class ArvelliNativeModule(private val reactContext: ReactApplicationContext) :
       promise.resolve(false)
     } catch (e: Exception) {
       promise.reject("E_WHATSAPP", e)
+    }
+  }
+
+  // ---------------------------------------------------------------- File downloads
+
+  /**
+   * options: { filename, mimeType, base64?, url?, notificationTitle? }
+   * Resolves { uri, filename, notified }. If notifications are off, opens the file directly.
+   */
+  @ReactMethod
+  fun saveFile(options: ReadableMap, promise: Promise) {
+    val rawName = if (options.hasKey("filename")) options.getString("filename") else null
+    val mimeType = (if (options.hasKey("mimeType")) options.getString("mimeType") else null)
+        ?.takeIf { it.isNotBlank() } ?: "application/pdf"
+    val base64 = if (options.hasKey("base64")) options.getString("base64") else null
+    val url = if (options.hasKey("url")) options.getString("url") else null
+    val title = (if (options.hasKey("notificationTitle")) options.getString("notificationTitle") else null)
+        ?: "Download complete"
+
+    ioExecutor.execute {
+      try {
+        val bytes = when {
+          !base64.isNullOrEmpty() -> FileDownloader.bytesFromBase64(base64)
+          !url.isNullOrEmpty() -> FileDownloader.bytesFromUrl(url)
+          else -> throw IllegalArgumentException("Nothing to download")
+        }
+        val saved = FileDownloader.save(reactContext, rawName, mimeType, bytes)
+        val notified = FileDownloader.notifyDownloaded(reactContext, saved, title)
+        reactContext.runOnUiQueueThread {
+          Toast.makeText(reactContext, "Saved to Downloads: ${saved.name}", Toast.LENGTH_SHORT).show()
+          if (!notified) {
+            // No notification permission: open the file right away instead.
+            try {
+              val activity = reactApplicationContext.currentActivity
+              val intent = FileDownloader.viewIntent(saved)
+              if (activity != null) activity.startActivity(intent) else reactContext.startActivity(intent)
+            } catch (e: ActivityNotFoundException) {
+              Toast.makeText(reactContext, "No app found to open ${saved.name}", Toast.LENGTH_LONG).show()
+            }
+          }
+        }
+        val result = Arguments.createMap().apply {
+          putString("uri", saved.uri.toString())
+          putString("filename", saved.name)
+          putBoolean("notified", notified)
+        }
+        promise.resolve(result)
+      } catch (e: Exception) {
+        promise.reject("E_DOWNLOAD", e.message ?: "Download failed", e)
+      }
     }
   }
 
@@ -196,6 +252,7 @@ class ArvelliNativeModule(private val reactContext: ReactApplicationContext) :
 
   override fun invalidate() {
     unregisterSmsReceiver()
+    ioExecutor.shutdown()
     reactContext.removeActivityEventListener(this)
     super.invalidate()
   }

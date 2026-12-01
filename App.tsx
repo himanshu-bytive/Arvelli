@@ -15,6 +15,8 @@ import {
   Linking,
   NativeModules,
   NativeEventEmitter,
+  PermissionsAndroid,
+  Alert,
 } from 'react-native';
 import {
   SafeAreaProvider,
@@ -22,7 +24,10 @@ import {
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
 import {WebView} from 'react-native-webview';
-import type {WebViewNavigation} from 'react-native-webview';
+import type {
+  WebViewMessageEvent,
+  WebViewNavigation,
+} from 'react-native-webview';
 import type {WebViewErrorEvent} from 'react-native-webview/lib/WebViewTypes';
 import Icon from 'react-native-vector-icons/Feather';
 import BootSplash from 'react-native-bootsplash';
@@ -85,11 +90,35 @@ const OTP_BRIDGE_JS = `
     function tagOtpInputs() {
       var inputs = document.querySelectorAll('input[autocomplete="one-time-code"], .mantine-PinInput-input, input[data-otp]');
       for (var i = 0; i < inputs.length; i++) {
-        inputs[i].setAttribute('autocomplete', 'one-time-code');
-        inputs[i].setAttribute('inputmode', 'numeric');
+        if (inputs[i].getAttribute('autocomplete') !== 'one-time-code') {
+          inputs[i].setAttribute('autocomplete', 'one-time-code');
+        }
+        if (inputs[i].getAttribute('inputmode') !== 'numeric') {
+          inputs[i].setAttribute('inputmode', 'numeric');
+        }
       }
+      reportOtpScreen(inputs);
     }
-    new MutationObserver(tagOtpInputs).observe(document.documentElement, {childList: true, subtree: true});
+    var lastOtpVisible = null;
+    function reportOtpScreen(inputs) {
+      var visible = false;
+      for (var i = 0; i < inputs.length; i++) {
+        if (inputs[i].getClientRects().length > 0) { visible = true; break; }
+      }
+      if (visible === lastOtpVisible) { return; }
+      lastOtpVisible = visible;
+      try {
+        window.ReactNativeWebView.postMessage(JSON.stringify({type: 'OTP_SCREEN', visible: visible}));
+      } catch (e) {}
+    }
+    // Coalesce DOM mutations: run the check at most once per animation frame.
+    var scheduled = false;
+    function scheduleCheck() {
+      if (scheduled) { return; }
+      scheduled = true;
+      requestAnimationFrame(function() { scheduled = false; tagOtpInputs(); });
+    }
+    new MutationObserver(scheduleCheck).observe(document.documentElement, {childList: true, subtree: true});
     tagOtpInputs();
   })();
   true;
@@ -105,6 +134,144 @@ const TABS = [
 
 type TabKey = (typeof TABS)[number]['key'];
 
+// Invoice / file downloads. The site downloads SIP invoices as blob: URLs
+// (createObjectURL + <a download>.click()) and e-commerce invoices as
+// <a href download> links; a WebView handles neither. This catches those
+// clicks, reads the file in the page and hands it to the app to save.
+const DOWNLOAD_BRIDGE_JS = `
+  (function() {
+    if (window.__arvelliDownloadBridge) { return; }
+    window.__arvelliDownloadBridge = true;
+    function post(msg) {
+      try { window.ReactNativeWebView.postMessage(JSON.stringify(msg)); } catch (e) {}
+    }
+    // Keep blobs reachable by URL; the site revokes the URL right after click().
+    var blobs = {};
+    var origCreate = URL.createObjectURL;
+    URL.createObjectURL = function(obj) {
+      var url = origCreate.apply(URL, arguments);
+      try { if (obj instanceof Blob) { blobs[url] = obj; } } catch (e) {}
+      return url;
+    };
+    var origRevoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = function(url) {
+      setTimeout(function() {
+        delete blobs[url];
+        try { origRevoke.call(URL, url); } catch (e) {}
+      }, 60000);
+    };
+    function fileName(a, href, mime) {
+      var n = a.getAttribute('download');
+      if (n) { return n; }
+      try {
+        var last = new URL(href, location.href).pathname.split('/').pop();
+        if (last && /\\.[a-z0-9]{2,5}$/i.test(last)) { return decodeURIComponent(last); }
+      } catch (e) {}
+      return 'invoice-' + Date.now() + (mime === 'application/pdf' ? '.pdf' : '');
+    }
+    function sendBlob(blob, name) {
+      var reader = new FileReader();
+      reader.onload = function() {
+        var s = String(reader.result);
+        post({type: 'DOWNLOAD_FILE', filename: name, mimeType: blob.type || 'application/pdf',
+              base64: s.slice(s.indexOf(',') + 1)});
+      };
+      reader.onerror = function() { post({type: 'DOWNLOAD_FAILED'}); };
+      reader.readAsDataURL(blob);
+    }
+    function isDownload(a, href) {
+      return a.hasAttribute('download') || /^blob:/i.test(href) ||
+        /^data:application\\/pdf/i.test(href) || /\\.pdf([?#]|$)/i.test(href);
+    }
+    document.addEventListener('click', function(e) {
+      var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+      if (!a) { return; }
+      var href = a.href;
+      if (!href || !isDownload(a, href)) { return; }
+      e.preventDefault();
+      if (/^blob:/i.test(href)) {
+        var blob = blobs[href];
+        var name = fileName(a, href, blob && blob.type);
+        if (blob) { sendBlob(blob, name); return; }
+        fetch(href).then(function(r) { return r.blob(); })
+          .then(function(b) { sendBlob(b, name); })
+          .catch(function() { post({type: 'DOWNLOAD_FAILED'}); });
+        return;
+      }
+      if (/^data:/i.test(href)) {
+        var comma = href.indexOf(',');
+        var meta = href.slice(5, comma);
+        var mime = meta.split(';')[0] || 'application/pdf';
+        var data = href.slice(comma + 1);
+        var b64 = /;base64/i.test(meta) ? data : btoa(unescape(encodeURIComponent(decodeURIComponent(data))));
+        post({type: 'DOWNLOAD_FILE', filename: fileName(a, href, mime), mimeType: mime, base64: b64});
+        return;
+      }
+      // Regular URL: try in-page (sends the site's session); if CORS blocks it,
+      // let the app download it natively.
+      var guessed = fileName(a, href, 'application/pdf');
+      fetch(href, {credentials: 'include'})
+        .then(function(r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.blob(); })
+        .then(function(b) { sendBlob(b, guessed); })
+        .catch(function() { post({type: 'DOWNLOAD_FILE', url: href, filename: guessed, mimeType: 'application/pdf'}); });
+    }, true);
+  })();
+`;
+
+// Navigates inside the page with the site's own Next.js router (client-side,
+// no full reload), like tapping one of the site's links. Falls back to a full
+// page load if the router isn't available. Already on that page: scroll to top.
+function tabNavigationJs(path: string): string {
+  const p = JSON.stringify(path);
+  return `
+    (function() {
+      var path = ${p};
+      if (window.location.pathname === path) {
+        window.scrollTo({top: 0, behavior: 'smooth'});
+        return;
+      }
+      var router = window.next && window.next.router;
+      if (router && typeof router.push === 'function') {
+        router.push(path);
+      } else {
+        window.location.href = path;
+      }
+    })();
+    true;
+  `;
+}
+
+// Prefetches the tab pages in the background so switching tabs is fast.
+// Home and Categories are prefetched in full (switching is near-instant).
+// Wishlist, Cart and Account hold per-user data, so they get the default
+// light prefetch and always load fresh content.
+const FULL_PREFETCH_PATHS = ['/', '/categories'];
+const PREFETCH_TABS_JS = `
+  (function() {
+    var paths = ${JSON.stringify(TABS.map(t => t.path))};
+    var fullPaths = ${JSON.stringify(FULL_PREFETCH_PATHS)};
+    function prefetch() {
+      var router = window.next && window.next.router;
+      if (!router || typeof router.prefetch !== 'function') { return false; }
+      for (var i = 0; i < paths.length; i++) {
+        try {
+          if (fullPaths.indexOf(paths[i]) !== -1) {
+            router.prefetch(paths[i], {kind: 'full'});
+          } else {
+            router.prefetch(paths[i]);
+          }
+        } catch (e) {}
+      }
+      return true;
+    }
+    var tries = 0;
+    (function retry() {
+      if (prefetch() || ++tries > 10) { return; }
+      setTimeout(retry, 1000);
+    })();
+  })();
+`;
+
 const DISABLE_ZOOM_JS = `
   var meta = document.querySelector('meta[name="viewport"]');
   if (!meta) {
@@ -115,6 +282,8 @@ const DISABLE_ZOOM_JS = `
   meta.content = 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover';
   document.addEventListener('gesturestart', function(e) { e.preventDefault(); });
   ${OTP_BRIDGE_JS}
+  ${PREFETCH_TABS_JS}
+  ${DOWNLOAD_BRIDGE_JS}
 
   document.addEventListener('click', function(e) {
     var el = e.target;
@@ -127,6 +296,60 @@ const DISABLE_ZOOM_JS = `
   }, true);
   true;
 `;
+
+// Stable references so re-renders of AppContent don't push new props to the
+// native WebView.
+const WEB_SOURCE = {uri: `${BASE_URL}/`};
+const ORIGIN_WHITELIST = ['http://*', 'https://*', 'mailto:*', 'tel:*', 'sms:*'];
+const EXTERNAL_URL_RE =
+  /^(mailto:|tel:|sms:|whatsapp:|intent:|https?:\/\/(wa\.me|api\.whatsapp\.com|web\.whatsapp\.com|t\.me|telegram\.me)\/)/;
+const renderWebViewError = () => <View />;
+
+type DownloadMessage = {
+  filename?: string;
+  mimeType?: string;
+  base64?: string;
+  url?: string;
+};
+
+// Saves a file sent by the page. Android: Downloads folder + notification;
+// iOS: app's Files folder + notification (opens the PDF viewer when tapped).
+async function saveDownloadedFile(msg: DownloadMessage) {
+  if (!ArvelliNative?.saveFile) {
+    if (msg.url) {
+      Linking.openURL(msg.url).catch(() => {});
+    }
+    return;
+  }
+  try {
+    if (Platform.OS === 'android' && Number(Platform.Version) >= 33) {
+      await PermissionsAndroid.request(
+        PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS,
+      ).catch(() => null);
+    }
+    await ArvelliNative.saveFile({
+      filename: msg.filename,
+      mimeType: msg.mimeType || 'application/pdf',
+      base64: msg.base64,
+      url: msg.url,
+      notificationTitle: 'Invoice downloaded',
+    });
+  } catch {
+    Alert.alert('Download failed', 'Could not download the file. Please try again.');
+  }
+}
+
+function onShouldStartLoadWithRequest(request: {url: string}) {
+  if (EXTERNAL_URL_RE.test(request.url)) {
+    openExternalUrl(request.url);
+    return false;
+  }
+  return true;
+}
+
+function onOpenWindow(e: {nativeEvent: {targetUrl: string}}) {
+  openExternalUrl(e.nativeEvent.targetUrl);
+}
 
 function getActiveTab(url: string): TabKey {
   if (!url) {return 'home';}
@@ -158,7 +381,8 @@ function AppContent() {
   const [canGoBack, setCanGoBack] = useState(false);
   const [isOffline, setIsOffline] = useState(false);
   const [activeTab, setActiveTab] = useState<TabKey>('home');
-  const [currentUrl, setCurrentUrl] = useState(`${BASE_URL}/`);
+  // Hides the bottom tab bar while the website's OTP screen is open.
+  const [isOtpScreen, setIsOtpScreen] = useState(false);
   const tabBarSafeAreaStyle = React.useMemo(
     () =>
       StyleSheet.create({
@@ -172,7 +396,6 @@ function AppContent() {
     (navState: WebViewNavigation) => {
       setCanGoBack(navState.canGoBack);
       if (navState.url) {
-        setCurrentUrl(navState.url);
         setActiveTab(getActiveTab(navState.url));
       }
     },
@@ -194,29 +417,20 @@ function AppContent() {
             }
             if (loginBtn) {
               loginBtn.click();
-            } else {
-              window.location.href = '${BASE_URL}/account';
+              return true;
             }
-          })();
+            return false;
+          })() || (function() { ${tabNavigationJs(tab.path)} })();
           true;
         `;
         webViewRef.current?.injectJavaScript(checkLoginAndNavigate);
         setActiveTab('account');
         return;
       }
-      const targetUrl = `${BASE_URL}${tab.path}`;
-      if (currentUrl !== targetUrl) {
-        webViewRef.current?.injectJavaScript(
-          `window.location.href = '${targetUrl}'; true;`,
-        );
-      } else {
-        webViewRef.current?.injectJavaScript(
-          `window.scrollTo({top: 0, behavior: 'smooth'}); true;`,
-        );
-      }
+      webViewRef.current?.injectJavaScript(tabNavigationJs(tab.path));
       setActiveTab(tab.key);
     },
-    [currentUrl],
+    [],
   );
 
   const onError = useCallback((event: WebViewErrorEvent) => {
@@ -240,6 +454,30 @@ function AppContent() {
   const handleRetry = useCallback(() => {
     setIsOffline(false);
     webViewRef.current?.reload();
+  }, []);
+
+  const onLoadStart = useCallback(() => setIsOtpScreen(false), []);
+
+  const onLoadEnd = useCallback(() => {
+    setIsOffline(false);
+    BootSplash.hide({fade: true});
+  }, []);
+
+  const onMessage = useCallback((event: WebViewMessageEvent) => {
+    try {
+      const data = JSON.parse(event.nativeEvent.data);
+      if ((data.type === 'openURL' || data.type === 'OPEN_URL') && data.url) {
+        openExternalUrl(data.url);
+      } else if (data.type === 'DOWNLOAD_FILE') {
+        saveDownloadedFile(data);
+      } else if (data.type === 'DOWNLOAD_FAILED') {
+        Alert.alert('Download failed', 'Could not download the file. Please try again.');
+      } else if (data.type === 'OTP_SCREEN') {
+        setIsOtpScreen(!!data.visible);
+      } else if (data.type === 'OTP_REQUESTED' && Platform.OS === 'android') {
+        ArvelliNative?.startOtpListener?.().catch(() => {});
+      }
+    } catch {}
   }, []);
 
   // Android: OTP read via SMS User Consent API, pushed into the page as the
@@ -291,17 +529,13 @@ function AppContent() {
       <View style={styles.container}>
         <WebView
           ref={webViewRef}
-          source={{uri: `${BASE_URL}/`}}
+          source={WEB_SOURCE}
           style={isOffline ? styles.hidden : styles.webview}
           onNavigationStateChange={onNavigationStateChange}
           onError={onError}
-          onLoadEnd={() => {
-            if (isOffline) {
-              setIsOffline(false);
-            }
-            BootSplash.hide({fade: true});
-          }}
-          renderError={() => <View />}
+          onLoadStart={onLoadStart}
+          onLoadEnd={onLoadEnd}
+          renderError={renderWebViewError}
           sharedCookiesEnabled={true}
           thirdPartyCookiesEnabled={true}
           allowsBackForwardNavigationGestures={true}
@@ -319,38 +553,18 @@ function AppContent() {
           pullToRefreshEnabled={true}
           allowFileAccess={true}
           setSupportMultipleWindows={false}
-          onOpenWindow={e => {
-            openExternalUrl(e.nativeEvent.targetUrl);
-          }}
+          onOpenWindow={onOpenWindow}
           bounces={true}
+          // iOS: the library leaves scroll momentum at 0 on the new
+          // architecture, which kills momentum scrolling. Use the system default.
+          // iOS only: Android passes this prop to native unconverted and
+          // crashes on the string value.
+          decelerationRate={Platform.OS === 'ios' ? 'normal' : undefined}
           overScrollMode="always"
           applicationNameForUserAgent="ArvelliApp/1.0"
-          originWhitelist={['http://*', 'https://*', 'mailto:*', 'tel:*', 'sms:*']}
-          onMessage={event => {
-            try {
-              const data = JSON.parse(event.nativeEvent.data);
-              if ((data.type === 'openURL' || data.type === 'OPEN_URL') && data.url) {
-                openExternalUrl(data.url);
-              } else if (data.type === 'OTP_REQUESTED' && Platform.OS === 'android') {
-                ArvelliNative?.startOtpListener?.().catch(() => {});
-              }
-            } catch {}
-          }}
-          onShouldStartLoadWithRequest={request => {
-            const {url} = request;
-            if (
-              url.startsWith('mailto:') ||
-              url.startsWith('tel:') ||
-              url.startsWith('sms:') ||
-              url.startsWith('whatsapp:') ||
-              url.startsWith('intent:') ||
-              /^https?:\/\/(wa\.me|api\.whatsapp\.com|web\.whatsapp\.com|t\.me|telegram\.me)\//.test(url)
-            ) {
-              openExternalUrl(url);
-              return false;
-            }
-            return true;
-          }}
+          originWhitelist={ORIGIN_WHITELIST}
+          onMessage={onMessage}
+          onShouldStartLoadWithRequest={onShouldStartLoadWithRequest}
         />
         {isOffline && (
           <View style={styles.offlineContainer}>
@@ -368,36 +582,40 @@ function AppContent() {
           </View>
         )}
 
-        {/* Bottom Tab Bar */}
-        <View
-          style={[
-            styles.tabBar,
-            tabBarSafeAreaStyle,
-          ]}>
-          {TABS.map(tab => {
-            const isActive = activeTab === tab.key;
-            return (
-              <TouchableOpacity
-                key={tab.key}
-                style={styles.tabItem}
-                onPress={() => onTabPress(tab)}
-                activeOpacity={0.7}>
-                <Icon
-                  name={tab.icon}
-                  size={22}
-                  color={isActive ? ACCENT : '#999999'}
-                />
-                <Text
-                  style={[
-                    styles.tabLabel,
-                    isActive && styles.tabLabelActive,
-                  ]}>
-                  {tab.label}
-                </Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
+        {/* Bottom Tab Bar (hidden on the OTP screen) */}
+        {isOtpScreen ? (
+          <View style={[styles.tabBarHiddenSpacer, {height: insets.bottom}]} />
+        ) : (
+          <View
+            style={[
+              styles.tabBar,
+              tabBarSafeAreaStyle,
+            ]}>
+            {TABS.map(tab => {
+              const isActive = activeTab === tab.key;
+              return (
+                <TouchableOpacity
+                  key={tab.key}
+                  style={styles.tabItem}
+                  onPress={() => onTabPress(tab)}
+                  activeOpacity={0.7}>
+                  <Icon
+                    name={tab.icon}
+                    size={22}
+                    color={isActive ? ACCENT : '#999999'}
+                  />
+                  <Text
+                    style={[
+                      styles.tabLabel,
+                      isActive && styles.tabLabelActive,
+                    ]}>
+                    {tab.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        )}
       </View>
     </SafeAreaView>
   );
@@ -474,6 +692,9 @@ const styles = StyleSheet.create({
     shadowOffset: {width: 0, height: -3},
     shadowOpacity: 0.08,
     shadowRadius: 6,
+  },
+  tabBarHiddenSpacer: {
+    backgroundColor: '#ffffff',
   },
   tabItem: {
     flex: 1,
