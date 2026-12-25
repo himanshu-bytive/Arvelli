@@ -229,6 +229,46 @@ const DOWNLOAD_BRIDGE_JS = `
   })();
 `;
 
+// Android only: workaround for SIP payments stuck on "Confirming your payment".
+// Android WebViews send the app's package name to Cashfree, which then may move
+// the whole page to its own checkout instead of using the popup. checkout()
+// returns {redirect: true} for that, and the site's SIP page wrongly treats it
+// as "payment finished" and opens the success page, cancelling the redirect.
+// This drops that result so the redirect can go ahead; real results and errors
+// pass through. Remove once the site ignores `redirect` itself.
+const CASHFREE_REDIRECT_FIX_JS = `
+  (function() {
+    if (window.__arvelliCashfreeFix) { return; }
+    window.__arvelliCashfreeFix = true;
+    function wrap(Original) {
+      if (typeof Original !== 'function') { return Original; }
+      return function() {
+        var cashfree = Original.apply(this, arguments);
+        if (cashfree && typeof cashfree.checkout === 'function') {
+          var checkout = cashfree.checkout;
+          cashfree.checkout = function() {
+            return Promise.resolve(checkout.apply(cashfree, arguments)).then(function(result) {
+              var redirectOnly = result && result.redirect && !result.paymentDetails && !result.error;
+              return redirectOnly ? {} : result;
+            });
+          };
+        }
+        return cashfree;
+      };
+    }
+    // The SDK may load before or after this script.
+    var current = wrap(window.Cashfree);
+    try {
+      Object.defineProperty(window, 'Cashfree', {
+        configurable: true,
+        enumerable: true,
+        get: function() { return current; },
+        set: function(value) { current = wrap(value); }
+      });
+    } catch (e) {}
+  })();
+`;
+
 // Navigates inside the page with the site's own Next.js router (client-side,
 // no full reload), like tapping one of the site's links. Falls back to a full
 // page load if the router isn't available. Already on that page: scroll to top.
@@ -295,6 +335,7 @@ const DISABLE_ZOOM_JS = `
   ${OTP_BRIDGE_JS}
   ${PREFETCH_TABS_JS}
   ${DOWNLOAD_BRIDGE_JS}
+  ${Platform.OS === 'android' ? CASHFREE_REDIRECT_FIX_JS : ''}
 
   document.addEventListener('click', function(e) {
     var el = e.target;

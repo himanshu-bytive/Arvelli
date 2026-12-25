@@ -99,8 +99,8 @@ android {
         applicationId "com.arvelli"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 22
-        versionName "1.6"
+        versionCode 24
+        versionName "1.7"
     }
     signingConfigs {
         debug {
